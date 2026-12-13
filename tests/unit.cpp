@@ -185,6 +185,17 @@ int main() {
            "scheme in state identity");
     expect(buildUrl({"a.example", 8443, true, ""}) == "https://a.example:8443/", "URL custom port");
     expect(buildUrl({"a.example", 80, false, ""}) == "http://a.example/", "URL default port");
+    expect(localConnectAddress({"a.example", 80, false, ""}, "127.0.0.1") == "127.0.0.1" &&
+           localConnectAddress({"a.example", 80, false, "::"}, "127.0.0.1") == "::1" &&
+           localConnectAddress({"a.example", 80, false, "::"}, "::1") == "::1" &&
+           localConnectAddress({"a.example", 80, false, "10.0.0.5"}, "127.0.0.1") == "10.0.0.5",
+           "local connection address follows the listen directive");
+    {
+      Result r{true, 200, 3, "", "10.0.0.5"};
+      expect(describe(r) == "OK 200 (3ms) via 10.0.0.5", "describe shows the local address");
+      r = Result{false, 0, 0, "Connection refused", ""};
+      expect(describe(r) == "FAIL Connection refused", "describe failure");
+    }
     State state;
     expect(updateState(state, false, 3) == Event::None && state.fails == 1, "first failure");
     expect(updateState(state, true, 3) == Event::None && state.fails == 0, "failure reset");
