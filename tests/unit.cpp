@@ -285,6 +285,65 @@ int main() {
     rejects([&] { validateConfig({{"local_address", "127.0.0.1,evil"}}); }, "invalid local address");
     rejects([&] { validateConfig({{"smtp_url", "smtp://localhost:25"}, {"mail_to", "a@b"},
                                  {"mail_from", "c@d"}}); }, "plaintext SMTP refused");
+    {
+      const Config mail{{"smtp_url", "smtps://smtp.example.com:465"}, {"mail_to", "you@example.com"},
+                        {"mail_from", "monitor@example.com"}};
+      validateConfig(mail);
+      auto with = [&](const std::string& key, const std::string& value) {
+        Config c = mail;
+        c[key] = value;
+        return c;
+      };
+      rejects([&] { validateConfig(with("smtp_url", "smtps://user:secret@smtp.example.com")); },
+              "credentials in smtp_url refused");
+      rejects([&] { validateConfig(with("smtp_url", "smtps://")); }, "smtp_url without server");
+      rejects([&] { validateConfig(with("mail_to", "a@b.example, c@d.example")); }, "several recipients refused");
+      rejects([&] { validateConfig(with("mail_to", "Name <you@example.com>")); }, "display name refused");
+      rejects([&] { validateConfig(with("mail_from", "monitor")); }, "sender without domain");
+      {
+        Config c = mail;
+        c.erase("mail_from");
+        c["smtp_user"] = "apikey";
+        rejects([&] { validateConfig(c); }, "non-address smtp_user needs mail_from");
+        c["smtp_user"] = "monitor@example.com";
+        validateConfig(c);
+      }
+      rejects([&] { validateConfig(with("smtp_ca_file", "/nonexistent/ca.pem")); }, "missing smtp CA file");
+      rejects([&] { validateConfig({{"http_ca_file", "/"}}); }, "directory as CA file");
+      rejects([&] { validateConfig({{"health_path", "/a b"}}); }, "space in health_path");
+      rejects([&] { validateConfig({{"health_path", "/a#b"}}); }, "fragment in health_path");
+      rejects([&] { validateConfig({{"health_path", std::string("/a\tb")}}); }, "control in health_path");
+      rejects([&] { validateConfig({{"nginx_file_suffix", "a/b"}}); }, "slash in suffix");
+      validateConfig({{"nginx_file_suffix", ".conf"}, {"health_path", "/healthz?full=1"}});
+      expect(isEmailAddress("a.b+c@sub.example.org") && !isEmailAddress("a@b") &&
+             !isEmailAddress("a@@b.example") && !isEmailAddress("a@b..example") &&
+             !isEmailAddress("a@b.example\r\n"), "email address syntax");
+    }
+    {
+      const fs::path dir = fs::temp_directory_path() / ("nginxwatch-cfg-" + std::to_string(getpid()));
+      fs::create_directories(dir);
+      auto load = [&](const std::string& text) {
+        const fs::path file = dir / "test.conf";
+        std::ofstream(file, std::ios::trunc) << text;
+        fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write);
+        return loadConfig(file.string());
+      };
+      auto message = [&](const std::string& text) {
+        try { load(text); } catch (const std::exception& e) { return std::string(e.what()); }
+        return std::string();
+      };
+      expect(load("\xEF\xBB\xBFinterval_sec = 5\n# note\n\nhealth_path=/x = y\n") ==
+                 Config({{"interval_sec", "5"}, {"health_path", "/x = y"}}), "BOM, comments and '=' in values");
+      expect(message("a = 1\n").find("Unknown setting at") != std::string::npos &&
+             message("a = 1\n").find(":1: a") != std::string::npos, "unknown key named with its line");
+      expect(message("\ninterval_sec\n").find(":2: expected key = value") != std::string::npos,
+             "missing '=' explained");
+      expect(message("interval_sec = 1\ninterval_sec = 2\n").find("first set on line 1") != std::string::npos,
+             "duplicate names both lines");
+      expect(message("mail_to = \"you@example.com\"\n").find("without quotes") != std::string::npos,
+             "quoted values refused");
+      fs::remove_all(dir);
+    }
     expect(ignoreList({{"ignore", "EXAMPLE.com, test.example"}}).count("example.com"),
            "case-insensitive ignore list");
     const auto mail = buildMailText("a@b", "c@d", "test", "hello\nworld",

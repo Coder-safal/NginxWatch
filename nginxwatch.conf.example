@@ -1,5 +1,8 @@
 # Copy to nginxwatch.conf. Relative paths are relative to the working directory.
 nginx_dir = /etc/nginx/sites-enabled
+# Only read files ending in this suffix, for example .conf when nginx_dir is conf.d.
+# Files starting with a dot are always skipped.
+# nginx_file_suffix = .conf
 interval_sec = 30
 fails_before_down = 3
 timeout_sec = 10
@@ -17,6 +20,7 @@ log_file = nginxwatch.log
 # smtp_user = monitor@example.com
 # mail_from = monitor@example.com
 # mail_to = you@example.com
+# Values are used exactly as written: do not put quotes around them.
 # Set SMTP_PASS in the environment rather than storing it here.
 # smtp_starttls = 0
 # smtp_ca_file = /path/to/private-ca.pem

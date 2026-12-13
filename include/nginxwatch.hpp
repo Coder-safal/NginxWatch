@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <arpa/inet.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <cctype>
 #include <cerrno>
@@ -127,6 +128,7 @@ std::string buildMailText(const std::string& from, const std::string& to,
 std::string rfc5322Date(std::time_t t);
 std::string makeMessageId(const std::string& from);
 bool emailConfigured(const Config& cfg);
+bool isEmailAddress(const std::string& s);
 bool sendEmail(const Config& cfg, const std::string& subject, const std::string& body,
                std::string* error = nullptr);
 Event updateState(State& st, bool healthy, int failsNeeded);
