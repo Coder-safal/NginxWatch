@@ -270,6 +270,38 @@ int main() {
       expect(timeString(0).size() >= 25 && nowString().find(' ') == 10, "timestamps include the zone");
       fs::remove_all(dir);
     }
+    {
+      const fs::path dir = fs::temp_directory_path() / ("nginxwatch-scan-" + std::to_string(getpid()));
+      fs::remove_all(dir);
+      fs::create_directories(dir);
+      auto put = [&](const std::string& name, const std::string& text) {
+        std::ofstream(dir / name, std::ios::trunc) << text;
+      };
+      put("a.conf", "server { listen 80; server_name a.example; }");
+      put("b.conf", "server { listen 80; server_name b.example; }");
+      put(".hidden.conf", "server { listen 80; server_name hidden.example; }");
+      put("c.conf.bak", "server { listen 80; server_name backup.example; }");
+      fs::create_symlink(dir / "missing-target", dir / "dangling.conf");
+      Discovery first = scanNginxDir(dir.string(), "", {"ignored.example"}, {});
+      expect(first.sites.size() == 3 && first.errors.size() == 1 &&
+             first.errors[0].find("dangling.conf") != std::string::npos, "broken symlink isolated, dotfile skipped");
+      expect(scanNginxDir(dir.string(), ".conf", {}, {}).sites.size() == 2, "suffix filter");
+      put("b.conf", "server { listen 80; server_name b.example;");
+      const Discovery second = scanNginxDir(dir.string(), ".conf", {}, first.files);
+      expect(second.sites.size() == 2 && second.sites.count({"b.example", 80, false, ""}) &&
+             second.errors.size() == 2 &&
+             std::any_of(second.errors.begin(), second.errors.end(), [](const std::string& e) {
+               return e.find("b.conf") != std::string::npos &&
+                      e.find("still checking 1 endpoint") != std::string::npos;
+             }), "scan keeps previous endpoints of a broken file");
+      put("huge.conf", std::string(4 * 1024 * 1024 + 1, '#'));
+      const Discovery third = scanNginxDir(dir.string(), ".conf", {}, {});
+      expect(std::any_of(third.errors.begin(), third.errors.end(), [](const std::string& e) {
+               return e.find("huge.conf") != std::string::npos && e.find("4 MiB") != std::string::npos;
+             }), "files over 4 MiB are not read");
+      rejects([&] { scanNginxDir((dir / "nope").string(), "", {}, {}); }, "unlistable nginx_dir throws");
+      fs::remove_all(dir);
+    }
     const Result ok{true, 200, 1, "", ""};
     const Result fail{false, 502, 1, "HTTP 502", ""};
     expect(isHealthy(ok, fail, true, false), "local-only health");
