@@ -90,4 +90,4 @@ None found. No memory-safety defect, credential leak, command execution or TLS-v
 
 ## Resolution
 
-See the "Resolution" column in [VALIDATION.md](VALIDATION.md) for how each finding was fixed and which test covers it.
+All HIGH, MEDIUM and LOW findings were fixed on branch `fix/monitoring-production-hardening`. [VALIDATION.md](VALIDATION.md) lists, for each finding, how it was fixed and which test covers it, and what could not be verified in the audit environment (the sandboxed unit running under systemd, an IPv6-only listener, a real mail provider, and the first CI run on GitHub). The informational items remain design limits and are documented in [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).

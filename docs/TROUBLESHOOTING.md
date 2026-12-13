@@ -26,13 +26,20 @@ After updating the configuration, run **C/C++: Reset IntelliSense Database** or 
 | `curl/curl.h` missing | Install the libcurl development package, e.g. `libcurl4-openssl-dev` on Ubuntu/Debian |
 | curl link errors | Install development libraries and use the supplied Makefile; curl must appear after object files when linking |
 | Settings file cannot open | Copy the example, or supply `-c /absolute/path/to/nginxwatch.conf` |
-| Invalid setting | Check spelling, use whole-line comments and avoid quotes around values |
-| No testable sites | Check `nginx_dir`, concrete domain names, ignore list and supported listeners |
+| Invalid setting | The message names the file, line and setting. Check spelling, use whole-line comments and avoid quotes around values |
+| No testable sites | Check `nginx_dir`, `nginx_file_suffix`, concrete domain names, ignore list and supported listeners |
+| `WARNING discovery: <file>: ...` | That file could not be read or parsed; other files are still checked, and its endpoints from the last readable version keep being checked. Fix the file and run `nginx -t`; `discovery problems resolved` is logged when it reads again |
+| `NOTE ... proxy_protocol` | That listener expects the PROXY protocol header and cannot be checked directly; add a plain listener or check it publicly |
+| `NOTE ... include` | nginxwatch does not follow `include`; put complete site definitions in `nginx_dir` |
+| `--once` exits 2 with results | At least one nginx file could not be read, so the results are incomplete |
+| `WARNING cannot write log file` | Check the log path's directory, permissions and free space; monitoring and alerts continue and events still reach standard output |
+| `WARNING smtp_user is set but no SMTP password` | Set `SMTP_PASS` in the environment (or `/etc/nginxwatch/secret.env` for the service) |
 | Permission denied / broken symlink | Check readability of files, directories and symlink targets as the service user |
 | Local fails, public succeeds | Check `local_address`, nginx bind address, port, TLS certificate chain and whether public DNS serves a different machine |
 | HTTP 502/503/504 | Inspect nginx error logs and the application's upstream service |
 | Public DNS/connect failure | Check DNS, routing, firewall and proxy environment settings |
 | Certificate failure | Fix expiry, trust chain or the certificate's domain name; TLS validation stays enabled |
+| `Test email FAILED: <reason>` or `ERROR email ... failed (attempt N): <reason>` | The reason comes from the SMTP exchange, for example `Login denied` (credentials), `Couldn't connect to server` (host, port, firewall) or a certificate error |
 | SMTP authentication failed | Check provider settings and app password; `SMTP_PASS` overrides the file password |
 | SMTP connect timeout | Check outbound SMTP restrictions, hostname, port and TLS mode |
 | Accepted email absent | Check spam and SMTP provider delivery logs |
@@ -46,13 +53,13 @@ curl --noproxy '*' --resolve example.com:443:127.0.0.1 https://example.com/
 
 ## Supported nginx configuration
 
-The parser handles comments, quoted strings, escaped characters, nested locations, multiple server names, HTTP/HTTPS listeners, address-and-port listeners, IPv6 listen addresses, symlinks and duplicate endpoints. SSL is determined by the `ssl` listen option, rather than guessing from port 443. Duplicate domain/port/scheme endpoints are checked once. A server block without `listen` defaults to HTTP port 80.
+The parser tokenizes files like nginx does: `#`, quotes, `;`, `{` and `}` are special only at the start of a word (so `a#b` is one word), quoted strings and backslash escapes are handled, and unbalanced quotes or blocks are reported as errors for that file. It handles nested locations, multiple server names, HTTP/HTTPS listeners, address-and-port listeners, IPv6 listen addresses, symlinks and duplicate endpoints. HTTPS is determined by the `ssl` listen option or the legacy `ssl on;` directive, rather than guessing from port 443. Duplicate domain/port/scheme endpoints are checked once. A server block without `listen` defaults to HTTP port 80. Files starting with `.` are skipped, as are files larger than 4 MiB (reported as errors).
 
 Limits:
 
-- Only files directly inside `nginx_dir` are scanned. nginx `include` directives and subdirectories are not followed. Use complete site definitions in this folder. Stream/mail blocks, Unix sockets and QUIC-only listeners are skipped.
-- Wildcards, regular-expression names, variables, empty names, `_`, and `localhost` are skipped. Use a literal DNS name or IPv4 address. IPv6 literals in `server_name` and internationalized Unicode names are not supported; use a DNS name/punycode.
-- The local connection uses `local_address`, not the address in each `listen` directive. Configure a reachable address if nginx listens only on a specific interface. A single address applies to all sites.
+- Only files directly inside `nginx_dir` are scanned. nginx `include` directives and subdirectories are not followed (an `include` inside a server block is noted in the output). Use complete site definitions in this folder. Stream/mail blocks, Unix sockets, QUIC-only listeners and `proxy_protocol` listeners are skipped.
+- Wildcards, regular-expression names, variables, empty names, `_`, `localhost` and all-numeric names that are not valid IPv4 addresses are skipped. Use a literal DNS name or IPv4 address. IPv6 literals in `server_name` and internationalized Unicode names are not supported; use a DNS name/punycode.
+- The local connection goes to the address in the `listen` directive when it names one (`listen 10.0.0.5:80`), and to `local_address` for listeners on all IPv4 addresses or on a hostname. See [Configuration](CONFIGURATION.md).
 - Parsing finds endpoints; it does not validate nginx itself or evaluate nginx variables, templating, includes, or every nginx directive. Use `nginx -t` separately.
 - Each endpoint gets one request at the configured path. Redirect targets, page contents and upstream dependencies are not inspected. A 404 counts as healthy.
 - Checks are sequential. Failure thresholds count complete rounds, so many slow sites increase alert delay.
