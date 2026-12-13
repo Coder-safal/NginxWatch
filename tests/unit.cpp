@@ -39,8 +39,8 @@ int main() {
     )NGINX");
     expect(sites.size() == 6, "all listeners, aliases, lowercase and deduplication");
     std::set<Site> indexed(sites.begin(), sites.end());
-    expect(indexed.count({"example.com", 80, false}), "HTTP endpoint");
-    expect(indexed.count({"www.example.com", 8443, true}), "nonstandard HTTPS endpoint");
+    expect(indexed.count({"example.com", 80, false, ""}), "HTTP endpoint");
+    expect(indexed.count({"www.example.com", 8443, true, ""}), "nonstandard HTTPS endpoint");
     expect(parseSites("server { server_name default.example; }").front().port == 80,
            "implicit port 80");
     expect(!parseSites("server { listen 443; server_name plain.example; }").front().https,
@@ -49,9 +49,10 @@ int main() {
            "Unix sockets skipped");
     expect(parseSites("server { listen 443 quic; server_name quic.example; }").empty(),
            "QUIC-only listener skipped");
-    expect(parseListen({"127.0.0.1"}).first == 80, "address-only listener");
-    expect(parseListen({"[::1]:8080"}).first == 8080, "IPv6 listener");
-    expect(parseListen({"0.0.0.0:8443", "ssl"}) == std::make_pair(8443, true), "TLS option");
+    expect(parseListen({"127.0.0.1"}).port == 80, "address-only listener");
+    expect(parseListen({"[::1]:8080"}).port == 8080, "IPv6 listener");
+    expect(parseListen({"0.0.0.0:8443", "ssl"}).port == 8443 && parseListen({"0.0.0.0:8443", "ssl"}).ssl,
+           "TLS option");
     expect(parseSites("server { listen 80; server_name 'quoted.example'; set $x 'a\\'b#{}'; }").size() == 1,
            "escaped quote and hash in strings");
     rejects([&] { parseSites("server { server_name a.example;"); }, "unclosed block");
@@ -59,12 +60,131 @@ int main() {
     rejects([&] { parseSites("server { server_name \"a.example; }"); }, "unclosed quote");
     rejects([&] { parseListen({"99999999999999999999"}); }, "port overflow");
     rejects([&] { parseListen({"65536"}); }, "port range");
+
+    // --- nginx tokenizer: follows nginx's rules for where '#', quotes and '}' are special
+    expect(tokenizeNginx("a#b c;") == std::vector<std::string>({"v:a#b", "v:c", ";"}),
+           "hash inside a word is not a comment");
+    expect(tokenizeNginx("a #comment ; {\nb;") == std::vector<std::string>({"v:a", "v:b", ";"}),
+           "hash at token start is a comment to end of line");
+    expect(tokenizeNginx("x Hello\"World;") == std::vector<std::string>({"v:x", "v:Hello\"World", ";"}),
+           "quote inside a word is literal");
+    expect(tokenizeNginx("rewrite ^/x}y /z;") ==
+               std::vector<std::string>({"v:rewrite", "v:^/x}y", "v:/z", ";"}),
+           "closing brace inside a word is literal");
+    expect(tokenizeNginx("proxy_pass http://${up}/;") ==
+               std::vector<std::string>({"v:proxy_pass", "v:http://${up}/", ";"}),
+           "${variable} syntax stays inside the word");
+    expect(tokenizeNginx("a\\x \"t\\tq\\\"\" b\\;c;") ==
+               std::vector<std::string>({"v:a\\x", "v:t\tq\"", "v:b\\;c", ";"}),
+           "nginx escape rules: known escapes converted, others kept");
+    expect(tokenizeNginx("server{listen 80;}") ==
+               std::vector<std::string>({"v:server", "{", "v:listen", "v:80", ";", "}"}),
+           "braces and semicolons without spaces");
+    expect(tokenizeNginx("a 'multi\nline' b\n  c;") ==
+               std::vector<std::string>({"v:a", "v:multi\nline", "v:b", "v:c", ";"}),
+           "multiline directive and quoted newline");
+    expect(tokenizeNginx("").empty() && tokenizeNginx("  \n# only a comment\n").empty(),
+           "empty and comment-only text");
+    rejects([&] { tokenizeNginx("a \"b\"c;"); }, "text glued to a closing quote");
+    rejects([&] { tokenizeNginx("a b\\"); }, "dangling escape");
+
+    // --- regression: a mid-word '#' used to swallow the next directive (audit H3)
+    {
+      const auto s = parseSites("server { listen 80; return 301 https://a.example/#top;\n"
+                                "server_name kept.example; }");
+      expect(s.size() == 1 && s.front().host == "kept.example", "server_name after mid-word hash");
+      expect(parseSites("server { listen 80; return 200 Hello\"World;\nserver_name q.example; }").size() == 1,
+             "mid-word quote accepted like nginx");
+      expect(parseSites("server { listen 80; rewrite ^/x}y /z; server_name b.example; }").size() == 1,
+             "mid-word brace accepted like nginx");
+      expect(parseSites("server { listen 80; server_name exa\\mple.com; }").empty(),
+             "unknown escape kept, so the odd name is not monitored as example.com");
+    }
+
+    // --- listeners
+    {
+      const Listen pp = parseListen({"8080", "proxy_protocol"});
+      expect(pp.port == 0 && !pp.skipped.empty(), "proxy_protocol listener skipped with a reason");
+      std::vector<std::string> notes;
+      expect(parseSites("server { listen 8080 proxy_protocol; server_name pp.example; }", &notes).empty() &&
+             notes.size() == 1 && notes[0].find("proxy_protocol") != std::string::npos,
+             "proxy_protocol reported as a discovery note");
+      expect(parseListen({"[::]:80"}).address == "::", "IPv6 wildcard is IPv6-only by default");
+      expect(parseListen({"[::]:80", "ipv6only=off"}).address.empty(), "dual-stack wildcard");
+      expect(parseListen({"*:8080"}).address.empty() && parseListen({"*:8080"}).port == 8080, "*:port");
+      expect(parseListen({"0.0.0.0"}).port == 80 && parseListen({"0.0.0.0"}).address.empty(),
+             "IPv4 wildcard address only");
+      expect(parseListen({"10.0.0.5:81"}).address == "10.0.0.5", "specific IPv4 address kept");
+      expect(parseListen({"[2001:db8::5]"}).address == "2001:db8::5" &&
+             parseListen({"[2001:db8::5]"}).port == 80, "IPv6 address without port");
+      expect(parseListen({"localhost:8080"}).address.empty() && parseListen({"localhost:8080"}).port == 8080,
+             "host name listen falls back to local_address");
+      expect(parseListen({"443", "ssl", "http2", "default_server", "reuseport"}).ssl, "extra listen options");
+      rejects([&] { parseListen({"[::1"}); }, "unterminated IPv6 bracket");
+      rejects([&] { parseListen({"[::1]x"}); }, "garbage after IPv6 bracket");
+      rejects([&] { parseListen({"127.0.0.1:80x"}); }, "non-numeric port");
+      rejects([&] { parseListen({"0"}); }, "port zero");
+      rejects([&] { parseListen({""}); }, "empty listen address");
+      rejects([&] { parseListen({}); }, "listen without arguments");
+      rejects([&] { parseSites("server { listen; server_name a.example; }"); }, "listen directive without value");
+    }
+
+    // --- server blocks
+    {
+      const auto v6only = parseSites("server { listen [::]:80; server_name v6.example; }");
+      expect(v6only.size() == 1 && v6only.front().address == "::", "IPv6-only server keeps :: address");
+      const auto both = parseSites("server { listen 80; listen [::]:80; server_name d.example; }");
+      expect(both.size() == 1 && both.front().address.empty(), "IPv4 wildcard wins when both exist");
+      const auto bound = parseSites("server { listen 10.0.0.5:80; listen 127.0.0.1:80; server_name b.example; }");
+      expect(bound.size() == 1 && bound.front().address == "127.0.0.1", "loopback preferred among bound addresses");
+      const auto sslOn = parseSites("server { listen 443; ssl on; server_name legacy.example; }");
+      expect(sslOn.size() == 1 && sslOn.front().https, "legacy 'ssl on' marks listeners as HTTPS");
+      expect(!parseSites("server { listen 443; ssl off; server_name off.example; }").front().https, "ssl off");
+      std::vector<std::string> notes;
+      parseSites("server { include snippets/listen.conf; server_name inc.example; }", &notes);
+      expect(notes.size() == 1 && notes[0].find("include") != std::string::npos, "include inside server noted");
+      const auto multi = parseSites("server { listen 80; server_name a.example; server_name b.example; }\n"
+                                    "server { listen 81; server_name a.example; }");
+      expect(multi.size() == 3, "repeated server_name directives and multiple server blocks");
+      expect(parseSites("server { listen 80; server_name _; }").empty(), "catch-all server skipped");
+      expect(parseSites("server { listen 80; server_name .example.com *.example.com www.example.*; }").empty(),
+             "wildcard names skipped");
+      expect(parseSites("server { listen 80; server_name ~^(?<sub>.+)\\.example\\.com$; }").empty(),
+             "regex names skipped");
+      expect(parseSites("server { listen 80; server_name $host; }").empty(), "variable names skipped");
+      expect(parseSites("").empty() && parseSites("# nothing here\n").empty(), "empty files");
+      expect(parseSites("http { server { listen 80; server_name nested.example;\n"
+                        "  location / { if ($x) { return 403; } } } }").size() == 1, "nested blocks");
+      expect(parseSites("mail { server { listen 25; server_name mx.example; } }").empty(), "mail blocks skipped");
+      rejects([&] { parseSites("}"); }, "stray closing brace");
+      rejects([&] { parseSites("{ }"); }, "block without a name");
+      rejects([&] { parseSites("server { listen 80; server_name a.example; } listen"); }, "trailing directive");
+      rejects([&] { parseSites("server { listen 70000; server_name a.example; }"); }, "invalid port in server");
+    }
+
+    // --- endpoint merging and names
+    {
+      expect(preferAddress("10.0.0.5", "") == "" && preferAddress("::", "127.0.0.1") == "::" &&
+             preferAddress("10.0.0.9", "10.0.0.5") == "10.0.0.5" && preferAddress("::1", "127.0.0.1") == "127.0.0.1",
+             "deterministic local address preference");
+      std::set<Site> merged;
+      mergeSite(merged, {"m.example", 80, false, "10.0.0.5"});
+      mergeSite(merged, {"m.example", 80, false, ""});
+      mergeSite(merged, {"m.example", 80, true, "::"});
+      expect(merged.size() == 2 && merged.begin()->address.empty(), "endpoints merged by host, port and scheme");
+      expect(!isTestableName("12345") && !isTestableName("1.2.3") && !isTestableName("999.1.1.1") &&
+             !isTestableName("01.2.3.4") && isTestableName("10.1.2.3"), "numeric names must be dotted IPv4");
+      expect(isTestableName("xn--bcher-kva.example") && isTestableName("a.example.") &&
+             !isTestableName("a-.example") && !isTestableName(std::string(64, 'a') + ".example"),
+             "DNS label rules");
+      expect(sanitizeText("ok\r\nFAKE\tx\x7f") == "ok??FAKE?x?", "control characters neutralised");
+    }
     expect(!isTestableName("bad_name.example") && !isTestableName("-bad.example") &&
            !isTestableName("a..example") && isTestableName("127.0.0.1"), "literal name validation");
-    expect(siteKey({"a.example", 443, true}) != siteKey({"a.example", 443, false}),
+    expect(siteKey({"a.example", 443, true, ""}) != siteKey({"a.example", 443, false, ""}),
            "scheme in state identity");
-    expect(buildUrl({"a.example", 8443, true}) == "https://a.example:8443/", "URL custom port");
-    expect(buildUrl({"a.example", 80, false}) == "http://a.example/", "URL default port");
+    expect(buildUrl({"a.example", 8443, true, ""}) == "https://a.example:8443/", "URL custom port");
+    expect(buildUrl({"a.example", 80, false, ""}) == "http://a.example/", "URL default port");
     State state;
     expect(updateState(state, false, 3) == Event::None && state.fails == 1, "first failure");
     expect(updateState(state, true, 3) == Event::None && state.fails == 0, "failure reset");

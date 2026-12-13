@@ -4,7 +4,7 @@ Config loadConfig(const std::string& path) {
   Config cfg;
   std::istringstream f(readFile(path));
   const std::set<std::string> allowed = {
-    "nginx_dir", "interval_sec", "fails_before_down", "timeout_sec", "check_local",
+    "nginx_dir", "nginx_file_suffix", "interval_sec", "fails_before_down", "timeout_sec", "check_local",
     "check_public", "local_address", "health_path", "http_ca_file", "ignore", "log_file",
     "smtp_url", "smtp_user", "smtp_pass", "mail_from", "mail_to", "smtp_starttls",
     "smtp_ca_file"
