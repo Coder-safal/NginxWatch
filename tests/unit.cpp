@@ -205,6 +205,71 @@ int main() {
     expect(updateState(state, false, 3) == Event::None && state.fails == 3, "no duplicate DOWN");
     expect(updateState(state, true, 3) == Event::Recovered && !state.isDown, "recovery event");
     expect(updateState(state, true, 3) == Event::None, "no duplicate recovery");
+    {
+      State s2;
+      updateState(s2, false, 2);
+      const std::time_t started = s2.downSince;
+      expect(started != 0, "outage start recorded at first failure");
+      expect(updateState(s2, false, 2) == Event::WentDown && s2.downSince == started,
+             "DOWN keeps the first failure time");
+      expect(updateState(s2, true, 2) == Event::Recovered && s2.downSince == started,
+             "RECOVERED keeps the outage start for the duration");
+      updateState(s2, true, 2);
+      expect(s2.downSince == 0, "healthy round clears the outage start");
+      State one;
+      expect(updateState(one, false, 1) == Event::WentDown, "threshold of one");
+      State flap;
+      for (int i = 0; i < 10; ++i) {
+        expect(updateState(flap, false, 3) == Event::None, "intermittent failure below threshold");
+        expect(updateState(flap, true, 3) == Event::None, "intermittent recovery without DOWN");
+      }
+    }
+
+    // --- events, logging and delivery (stdout captured to keep test output readable)
+    {
+      const fs::path dir = fs::temp_directory_path() / ("nginxwatch-unit-" + std::to_string(getpid()));
+      fs::create_directories(dir);
+      const std::string logPath = (dir / "events.log").string();
+      std::ostringstream captured;
+      std::streambuf* original = std::cout.rdbuf(captured.rdbuf());
+      State st;
+      st.downSince = std::time(nullptr) - 600;
+      const Site site{"a.example", 443, true, ""};
+      const Result bad{false, 0, 0, "Connection refused", "127.0.0.1"};
+      const PendingAlert down = recordEvent(Event::WentDown, site, st, bad, bad, true, false, 3, logPath);
+      const PendingAlert up = recordEvent(Event::Recovered, site, st, bad, bad, true, false, 3, logPath);
+      PendingAlert unsent = down;
+      const bool delivered = deliverAlert(unsent, site, {}, logPath);
+      const fs::path blocked = dir / "blocked";
+      fs::create_directories(blocked);
+      bool threw = false;
+      try { logLine(blocked.string(), "cannot be written to a directory"); } catch (...) { threw = true; }
+      std::set<Site> before{{"gone.example", 80, false, ""}, {"kept.example", 80, false, ""}};
+      std::set<Site> after{{"kept.example", 80, false, ""}, {"new.example", 80, false, ""}};
+      std::map<Site, State> states;
+      states[{"gone.example", 80, false, ""}].isDown = true;
+      logDiscoveryChanges(before, after, states, logPath);
+      std::cout.rdbuf(original);
+      const std::string log = readFile(logPath);
+      expect(down.subject == "DOWN: https://a.example:443" && up.subject == "RECOVERED: https://a.example:443",
+             "alert subjects");
+      expect(down.body.find("Local: FAIL Connection refused via 127.0.0.1") != std::string::npos &&
+             down.body.find("Failed rounds: 3 in a row") != std::string::npos &&
+             down.body.find("Public:") == std::string::npos, "DOWN body");
+      expect(up.body.find("Was down for about 10 minute(s).") != std::string::npos, "RECOVERED duration");
+      expect(log.find("] DOWN https://a.example:443\n") != std::string::npos &&
+             log.find("] RECOVERED https://a.example:443\n") != std::string::npos, "events logged");
+      expect(!delivered && unsent.attempts == 1 &&
+             log.find("ERROR email for DOWN https://a.example:443 failed (attempt 1): email not configured") !=
+                 std::string::npos, "failed delivery logged with its reason");
+      expect(!threw && captured.str().find("cannot be written to a directory") != std::string::npos,
+             "log file failure does not throw and still reaches stdout");
+      expect(log.find("now checking:\n  http://new.example:80") != std::string::npos &&
+             log.find("no longer checking:\n  http://gone.example:80 (was DOWN)") != std::string::npos,
+             "discovery changes logged");
+      expect(timeString(0).size() >= 25 && nowString().find(' ') == 10, "timestamps include the zone");
+      fs::remove_all(dir);
+    }
     const Result ok{true, 200, 1, "", ""};
     const Result fail{false, 502, 1, "HTTP 502", ""};
     expect(isHealthy(ok, fail, true, false), "local-only health");

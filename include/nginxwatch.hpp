@@ -27,6 +27,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <csignal>
+#include <signal.h>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -79,11 +80,19 @@ using CurlList = std::unique_ptr<curl_slist, CurlListDeleter>;
 struct State {
   bool isDown = false;
   int fails = 0;
-  std::time_t downSince = 0;
+  std::time_t downSince = 0;  // time of the first failed round of the current outage
 };
 
 enum class Event { None, WentDown, Recovered };
 
+
+// An alert waiting for successful SMTP submission. Built once when the transition happens.
+struct PendingAlert {
+  Event event = Event::None;
+  std::string subject;
+  std::string body;
+  int attempts = 0;
+};
 
 struct MailBody {
   std::string data;
@@ -95,6 +104,7 @@ std::string trim(const std::string& s);
 std::vector<std::string> split(const std::string& s, char sep);
 bool allDigits(const std::string& s);
 std::string nowString();
+std::string timeString(std::time_t t);
 std::string readFile(const fs::path& p);
 void logLine(const std::string& logPath, const std::string& line);
 std::string toCrlf(const std::string& s);
@@ -122,14 +132,18 @@ bool sendEmail(const Config& cfg, const std::string& subject, const std::string&
 Event updateState(State& st, bool healthy, int failsNeeded);
 std::string buildAlertBody(const Site& s, const Result& local, const Result& pub,
                            bool useLocal, bool usePublic);
-bool handleEvent(Event ev, const Site& s, const State& st, const Result& local,
-                 const Result& pub, const Config& cfg, bool useLocal, bool usePublic,
-                 const std::string& logPath);
+PendingAlert recordEvent(Event ev, const Site& s, const State& st, const Result& local,
+                         const Result& pub, bool useLocal, bool usePublic, int failsNeeded,
+                         const std::string& logPath);
+bool deliverAlert(PendingAlert& alert, const Site& s, const Config& cfg, const std::string& logPath);
+void logDiscoveryChanges(const std::set<Site>& before, const std::set<Site>& after,
+                         const std::map<Site, State>& states, const std::string& logPath);
 std::set<std::string> ignoreList(const Config& cfg);
 int runOnce(const Config& cfg);
 void runForever(const Config& cfg);
 int runTestEmail(const Config& cfg);
-void printUsage();
+void printUsage(std::ostream& out);
+void installSignalHandlers();
 std::vector<std::string> tokenizeNginx(const std::string& text);
 bool isTestableName(const std::string& name);
 std::vector<Site> parseSites(const std::string& text, std::vector<std::string>* notes = nullptr);
