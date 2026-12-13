@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main, development, "fix/**", "feature/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  STRICT_FLAGS: -O2 -std=c++17 -Wall -Wextra -Wpedantic -Werror
+
+jobs:
+  build-and-test:
+    name: Build and test (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ make libcurl4-openssl-dev openssl python3 nginx
+      - name: Clean build with warnings as errors
+        run: |
+          make clean
+          make -j2 CXXFLAGS="$STRICT_FLAGS"
+      - name: Unit and integration tests
+        run: make test CXXFLAGS="$STRICT_FLAGS"
+
+  sanitizers:
+    name: AddressSanitizer and UndefinedBehaviorSanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ make libcurl4-openssl-dev openssl python3 nginx
+      - name: Sanitized build and tests
+        run: make -j2 sanitize
+
+  static-and-memory:
+    name: Static analysis, Valgrind and service checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ make libcurl4-openssl-dev openssl \
+            python3 cppcheck shellcheck valgrind
+      - name: cppcheck and shellcheck
+        run: make lint
+      - name: Valgrind
+        run: make -j2 valgrind
+      - name: systemd unit verification
+        run: |
+          systemd-analyze verify deploy/nginxwatch.service 2>&1 | tee verify.txt
+          if grep -v -e "is not executable" -e "No such file or directory" -e "Executable path" verify.txt | grep -q .; then
+            echo "systemd-analyze verify reported problems" >&2
+            exit 1
+          fi
+          systemd-analyze security --offline=true --threshold=20 deploy/nginxwatch.service
+      - name: Check for committed secrets
+        run: |
+          if git grep -nE -- '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----' -- ':!tests/' ; then
+            echo "A private key is committed" >&2
+            exit 1
+          fi
+          if git grep -nE '^[[:space:]]*smtp_pass[[:space:]]*=[[:space:]]*[^[:space:]]' -- '*.conf*' '*.example' ; then
+            echo "An SMTP password is committed in a configuration file" >&2
+            exit 1
+          fi

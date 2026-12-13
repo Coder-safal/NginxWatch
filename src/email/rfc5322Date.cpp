@@ -11,7 +11,7 @@ std::string rfc5322Date(std::time_t t) {
   char rest[32];
   if (std::strftime(rest, sizeof(rest), "%H:%M:%S %z", &tm) == 0) return "Thu, 01 Jan 1970 00:00:00 +0000";
   char buf[64];
-  std::snprintf(buf, sizeof(buf), "%s, %02d %s %04d %s", days[tm.tm_wday % 7], tm.tm_mday,
+  (void)std::snprintf(buf, sizeof(buf), "%s, %02d %s %04d %s", days[tm.tm_wday % 7], tm.tm_mday,
                 months[tm.tm_mon % 12], tm.tm_year + 1900, rest);
   return buf;
 }

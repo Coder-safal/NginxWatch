@@ -29,7 +29,7 @@ Config loadConfig(const std::string& path) {
       throw std::runtime_error("Unknown setting at " + where + ": " + sanitizeText(key));
     if (seenAt.count(key))
       throw std::runtime_error("Duplicate setting at " + where + ": " + key + " (first set on line " +
-                               std::to_string(seenAt[key]) + ")");
+                               std::to_string(seenAt[key]) + ')');
     std::string value = trim(line.substr(eq + 1));
     if (value.size() >= 2 && (value.front() == '"' || value.front() == '\'') &&
         value.back() == value.front())

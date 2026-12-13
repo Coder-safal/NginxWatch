@@ -2,7 +2,7 @@
 
 namespace {
 
-constexpr std::uintmax_t kMaxConfigBytes = 4 * 1024 * 1024;
+constexpr std::uintmax_t kMaxConfigBytes = std::uintmax_t{4} * 1024 * 1024;
 
 bool endsWith(const std::string& s, const std::string& suffix) {
   return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
