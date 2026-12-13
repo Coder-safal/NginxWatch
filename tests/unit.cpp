@@ -205,8 +205,8 @@ int main() {
     expect(updateState(state, false, 3) == Event::None && state.fails == 3, "no duplicate DOWN");
     expect(updateState(state, true, 3) == Event::Recovered && !state.isDown, "recovery event");
     expect(updateState(state, true, 3) == Event::None, "no duplicate recovery");
-    const Result ok{true, 200, 1, ""};
-    const Result fail{false, 502, 1, "HTTP 502"};
+    const Result ok{true, 200, 1, "", ""};
+    const Result fail{false, 502, 1, "HTTP 502", ""};
     expect(isHealthy(ok, fail, true, false), "local-only health");
     expect(isHealthy(fail, ok, false, true), "public-only health");
     expect(!isHealthy(ok, fail, true, true), "both paths required");
@@ -222,9 +222,30 @@ int main() {
                                  {"mail_from", "c@d"}}); }, "plaintext SMTP refused");
     expect(ignoreList({{"ignore", "EXAMPLE.com, test.example"}}).count("example.com"),
            "case-insensitive ignore list");
-    const auto mail = buildMailText("a@b", "c@d", "test", "hello\nworld");
-    expect(mail.find("Subject: test\r\n\r\nhello\r\nworld\r\n") != std::string::npos,
-           "SMTP headers and body");
+    const auto mail = buildMailText("a@b", "c@d", "test", "hello\nworld",
+                                    "Sun, 13 Dec 2026 15:00:00 +0000", "<1@b>");
+    expect(mail.rfind("Date: Sun, 13 Dec 2026 15:00:00 +0000\r\n", 0) == 0 &&
+           mail.find("\r\nFrom: <a@b>\r\nTo: <c@d>\r\nSubject: test\r\nMessage-ID: <1@b>\r\n") !=
+               std::string::npos &&
+           mail.find("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n") != std::string::npos &&
+           mail.find("\r\n\r\nhello\r\nworld\r\n") != std::string::npos, "SMTP headers and CRLF body");
+    {
+      const std::string date = rfc5322Date(0);
+      expect(date.size() == 31 && (date[26] == '+' || date[26] == '-') &&
+             (date.find("Thu, 01 Jan 1970") == 0 || date.find("Wed, 31 Dec 1969") == 0 ||
+              date.find("Fri, 02 Jan 1970") == 0), "RFC 5322 date format");
+      const std::string a = makeMessageId("monitor@example.com"), b = makeMessageId("monitor@example.com");
+      expect(a != b && a.front() == '<' && a.back() == '>' &&
+             a.find("@example.com>") != std::string::npos, "unique Message-ID with sender domain");
+      expect(makeMessageId("no-at-sign").find("@nginxwatch.invalid>") != std::string::npos,
+             "Message-ID fallback domain");
+      std::string why;
+      expect(!sendEmail({}, "s", "b", &why) && why.find("not configured") != std::string::npos,
+             "unconfigured email reports why");
+      expect(!sendEmail({{"smtp_url", "smtps://localhost:1"}, {"mail_to", "a@b.example"},
+                         {"mail_from", "c@d.example"}}, "bad\r\nBcc: x", "b", &why) &&
+             why.find("newline") != std::string::npos, "header injection refused");
+    }
     MailBody body{mail, 0};
     std::string uploaded;
     char chunk[7];

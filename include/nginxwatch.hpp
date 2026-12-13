@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <random>
 #include <map>
 #include <memory>
 #include <set>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include <arpa/inet.h>
+#include <unistd.h>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -110,9 +112,13 @@ std::string describe(const Result& r);
 bool isHealthy(const Result& local, const Result& pub, bool useLocal, bool usePublic);
 size_t readMailChunk(char* ptr, size_t size, size_t nmemb, void* userp);
 std::string buildMailText(const std::string& from, const std::string& to,
-                          const std::string& subject, const std::string& body);
+                          const std::string& subject, const std::string& body,
+                          const std::string& date, const std::string& messageId);
+std::string rfc5322Date(std::time_t t);
+std::string makeMessageId(const std::string& from);
 bool emailConfigured(const Config& cfg);
-bool sendEmail(const Config& cfg, const std::string& subject, const std::string& body);
+bool sendEmail(const Config& cfg, const std::string& subject, const std::string& body,
+               std::string* error = nullptr);
 Event updateState(State& st, bool healthy, int failsNeeded);
 std::string buildAlertBody(const Site& s, const Result& local, const Result& pub,
                            bool useLocal, bool usePublic);
