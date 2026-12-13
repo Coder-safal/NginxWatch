@@ -1,10 +1,12 @@
 """Behavioral tests against local HTTP and TLS SMTP servers; no internet required."""
 
+import base64
 import contextlib
 import http.server
 import os
 from pathlib import Path
 import signal
+import socket
 import shutil
 import socketserver
 import ssl
@@ -55,6 +57,7 @@ class SmtpHandler(socketserver.StreamRequestHandler):
                 self.connection = self.server.tls.wrap_socket(self.connection, server_side=True)
                 self.rfile = self.connection.makefile("rb")
                 self.wfile = self.connection.makefile("wb")
+            tls_active = False
             reply(b"220 localhost fixture")
             while True:
                 line = self.rfile.readline()
@@ -63,9 +66,26 @@ class SmtpHandler(socketserver.StreamRequestHandler):
                 verb = line.split(None, 1)[0].upper()
                 if verb in (b"EHLO", b"HELO"):
                     reply(b"250-localhost")
+                    if self.server.auth and (self.server.implicit_tls or tls_active):
+                        reply(b"250-AUTH PLAIN")
                     reply(b"250 STARTTLS")
+                elif verb == b"AUTH":
+                    parts = line.split()
+                    token = parts[2] if len(parts) > 2 else None
+                    if token is None:
+                        reply(b"334 ")
+                        token = self.rfile.readline().strip()
+                    with self.server.lock:
+                        self.server.auth_attempts.append(base64.b64decode(token).decode())
+                    if base64.b64decode(token).decode() == "\0" + self.server.auth[0] + "\0" + self.server.auth[1]:
+                        reply(b"235 authenticated")
+                    else:
+                        reply(b"535 authentication failed")
+                elif verb == b"RCPT" and self.server.reject_rcpt:
+                    reply(b"550 no such mailbox")
                 elif verb == b"STARTTLS":
                     reply(b"220 ready for TLS")
+                    tls_active = True
                     self.connection = self.server.tls.wrap_socket(self.connection, server_side=True)
                     self.rfile = self.connection.makefile("rb")
                     self.wfile = self.connection.makefile("wb")
@@ -83,7 +103,7 @@ class SmtpHandler(socketserver.StreamRequestHandler):
                         data.extend(part)
                     with self.server.lock:
                         self.server.attempts += 1
-                        if self.server.reject_next:
+                        if self.server.reject_next or self.server.reject_all:
                             self.server.reject_next = False
                             reply(b"451 temporary fixture error")
                         else:
@@ -169,6 +189,10 @@ class IntegrationTests(unittest.TestCase):
         smtp.messages = []
         smtp.attempts = 0
         smtp.reject_next = False
+        smtp.reject_all = False
+        smtp.reject_rcpt = False
+        smtp.auth = None
+        smtp.auth_attempts = []
         smtp.lock = threading.Lock()
         threading.Thread(target=smtp.serve_forever, daemon=True).start()
         self.addCleanup(smtp.server_close)
@@ -189,6 +213,9 @@ class IntegrationTests(unittest.TestCase):
                 return
             time.sleep(0.05)
         self.fail(message)
+
+    def output(self):
+        return (self.path / "process.log").read_text()
 
     def start_monitor(self):
         output = open(self.path / "process.log", "w+")
@@ -303,6 +330,20 @@ class IntegrationTests(unittest.TestCase):
             with self.subTest(setting=setting):
                 self.config.write_text(setting + "\n")
                 self.run_monitor("--once", expected=2)
+        for setting, message in (
+                ('mail_to = "you@example.com"', "without quotes"),
+                ("smtp_url = smtps://user:hunter2-secret@localhost:465\nmail_to = a@b.example\n"
+                 "mail_from = c@d.example", "must not contain a user name or password"),
+                ("smtp_url = smtps://localhost:465\nmail_to = a@b.example, c@d.example\n"
+                 "mail_from = c@d.example", "mail_to must be one address"),
+                ("http_ca_file = /nonexistent/ca.pem", "not a readable file"),
+                ("health_path = /a b", "health_path"),
+                ("misspelled = 1", "Unknown setting at")):
+            with self.subTest(setting=setting):
+                self.config.write_text(setting + "\n")
+                result = self.run_monitor("--once", expected=2)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("hunter2-secret", result.stdout + result.stderr)
         self.write_config()
         self.run_monitor("--once", "--test-email", expected=2)
         self.run_monitor("-c", expected=2)
@@ -386,6 +427,164 @@ class IntegrationTests(unittest.TestCase):
         after = sum(h == f"added.invalid:{self.port}" for _, h in HttpHandler.requests)
         self.assertEqual(before, after, "removed site still checked")
         self.assertIsNone(proc.poll())
+
+    def test_one_bad_file_does_not_stop_other_sites(self):
+        (self.sites / "broken.conf").write_text("server { server_name broken.invalid;")
+        result = self.run_monitor("--once", expected=2)
+        self.assertIn("OK 200", result.stdout, "the readable site must still be checked")
+        self.assertIn("broken.conf", result.stderr)
+        self.assertIn("incomplete", result.stdout + result.stderr)
+        (self.sites / "broken.conf").unlink()
+        HttpHandler.requests = []
+        proc = self.start_monitor()
+        self.wait_for(lambda: len(HttpHandler.requests) >= 1, "initial check missing")
+        # A file that breaks while running keeps its last good endpoints and is reported once.
+        (self.sites / "site.conf").write_text(
+            f"server {{ listen {self.port}; server_name fixture.invalid;\n")
+        start = len(HttpHandler.requests)
+        self.wait_for(lambda: len(HttpHandler.requests) >= start + 3, "checks stopped after a parse error")
+        self.assertEqual(self.output().count("site.conf"), 1, self.output())
+        self.assertIn("still checking 1 endpoint", self.output())
+        self.write_site()
+        self.wait_for(lambda: "discovery problems resolved" in self.output(), "recovery not logged")
+        self.assertIsNone(proc.poll())
+
+    def test_dotfiles_suffix_and_nginx_syntax(self):
+        (self.sites / ".hidden.conf").write_text(
+            f"server {{ listen {self.port}; server_name hidden.invalid; }}\n")
+        (self.sites / "site.conf.bak").write_text(
+            f"server {{ listen {self.port}; server_name backup.invalid; }}\n")
+        (self.sites / "syntax.conf").write_text(
+            f"server {{ listen {self.port}; server_name a#b.invalid 'quoted.invalid'; # comment }}\n"
+            f"  listen {self.port + 1} proxy_protocol; }}\n")
+        result = self.run_monitor("--once")
+        self.assertNotIn("hidden.invalid", result.stdout)
+        self.assertIn("backup.invalid", result.stdout)
+        # "#" inside a word is not a comment, so the next name must not be swallowed.
+        self.assertIn("quoted.invalid", result.stdout)
+        self.assertIn("proxy_protocol", result.stderr)
+        self.write_config(nginx_file_suffix=".conf")
+        result = self.run_monitor("--once")
+        self.assertNotIn("backup.invalid", result.stdout)
+        self.assertIn("fixture.invalid", result.stdout)
+
+    def test_legacy_ssl_on_is_https(self):
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(self.cert, self.root / "key.pem")
+        self.http.socket = tls.wrap_socket(self.http.socket, server_side=True)
+        (self.sites / "site.conf").write_text(
+            f"server {{ listen {self.port}; ssl on; server_name fixture.invalid; }}\n")
+        self.write_config(http_ca_file=self.cert)
+        result = self.run_monitor("--once")
+        self.assertIn(f"https://fixture.invalid:{self.port}", result.stdout)
+
+    def test_local_check_uses_bound_address(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.2", 0), HttpHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_port
+        (self.sites / "site.conf").write_text(
+            f"server {{ listen 127.0.0.2:{port}; server_name fixture.invalid; }}\n")
+        result = self.run_monitor("--once")
+        self.assertIn("OK 200", result.stdout)
+        self.assertEqual(HttpHandler.requests[-1][1], f"fixture.invalid:{port}")
+        self.assertIn("via 127.0.0.2", result.stdout)
+
+    def test_local_check_uses_ipv6_listen_address(self):
+        class Http6Server(http.server.ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+        try:
+            server6 = Http6Server(("::1", 0), HttpHandler)
+        except OSError:
+            self.skipTest("IPv6 loopback not available")
+        threading.Thread(target=server6.serve_forever, daemon=True).start()
+        self.addCleanup(server6.server_close)
+        self.addCleanup(server6.shutdown)
+        port6 = server6.server_address[1]
+        (self.sites / "site.conf").write_text(
+            f"server {{ listen [::1]:{port6}; server_name fixture.invalid; }}\n")
+        result = self.run_monitor("--once")
+        self.assertIn("OK 200", result.stdout)
+        self.assertIn("via ::1", result.stdout)
+
+    def test_signals_stop_promptly_during_slow_checks(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=sig):
+                HttpHandler.requests = []
+                HttpHandler.delay = 8
+                self.write_config(timeout_sec=20)
+                proc = self.start_monitor()
+                self.wait_for(lambda: len(HttpHandler.requests) >= 1, "check did not start")
+                started = time.monotonic()
+                proc.send_signal(sig)
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.assertLess(time.monotonic() - started, 3, "shutdown waited for the slow request")
+                HttpHandler.delay = 0
+
+    def test_unwritable_log_file_keeps_monitoring_and_alerting(self):
+        smtp = self.start_smtp()
+        self.write_config(**self.mail_settings(smtp))
+        proc = self.start_monitor()
+        self.wait_for(lambda: self.log.exists() and "nginxwatch started" in self.log.read_text(),
+                      "monitor did not start")
+        self.log.unlink()
+        self.log.mkdir()
+        HttpHandler.status = 502
+        self.wait_for(lambda: len(smtp.messages) == 1, "DOWN alert not sent while the log is unwritable")
+        self.assertIsNone(proc.poll(), "process must keep running")
+        self.assertIn("cannot write log file", self.output())
+        self.assertIn("DOWN http://fixture.invalid", self.output())
+
+    def test_email_headers_failure_reasons_and_storm_control(self):
+        smtp = self.start_smtp()
+        self.write_config(**self.mail_settings(smtp))
+        self.run_monitor("--test-email")
+        message = smtp.messages[0]
+        for header in ("Date: ", "Message-ID: <", "MIME-Version: 1.0",
+                       "Content-Type: text/plain; charset=UTF-8"):
+            self.assertIn(header, message)
+        smtp.reject_rcpt = True
+        result = self.run_monitor("--test-email", expected=1)
+        self.assertIn("Test email FAILED:", result.stderr)
+        self.assertRegex(result.stderr, r"FAILED: \S")
+        smtp.reject_rcpt = False
+        smtp.reject_all = True
+        smtp.attempts = 0
+        self.write_site(host="second.invalid", filename="second.conf")
+        HttpHandler.status = 502
+        self.write_config(fails_before_down=1, **self.mail_settings(smtp))
+        proc = self.start_monitor()
+        self.wait_for(lambda: smtp.attempts >= 3, "alerts were not retried")
+        rounds = len(HttpHandler.requests) / 2
+        self.assertLessEqual(smtp.attempts, rounds + 1, "more than one failed SMTP attempt per round")
+        self.assertRegex(self.log.read_text(), r"failed \(attempt 1\): \S")
+        self.assertEqual(self.log.read_text().count("] DOWN http://second.invalid"), 1,
+                         "DOWN event logged more than once")
+        self.assertIsNone(proc.poll())
+
+    def test_smtp_authentication_never_logs_password(self):
+        smtp = self.start_smtp()
+        smtp.auth = ("monitor@example.test", "correct-horse-battery")
+        settings = self.mail_settings(smtp)
+        self.write_config(smtp_user="monitor@example.test", **settings)
+        env = dict(os.environ, SMTP_PASS="correct-horse-battery")
+        result = self.run_monitor("--test-email", env=env)
+        self.assertEqual(len(smtp.messages), 1)
+        self.assertNotIn("correct-horse-battery", result.stdout + result.stderr)
+        env["SMTP_PASS"] = "wrong-password-value"
+        result = self.run_monitor("--test-email", expected=1, env=env)
+        self.assertNotIn("wrong-password-value", result.stdout + result.stderr)
+        self.assertEqual(len(smtp.messages), 1)
+        if self.log.exists():
+            self.assertNotIn("password-value", self.log.read_text())
+
+    def test_public_check_dns_failure(self):
+        self.write_site(host="does-not-exist.invalid")
+        self.write_config(check_local=0, check_public=1)
+        env = dict(os.environ, NO_PROXY="*", no_proxy="*")
+        result = self.run_monitor("--once", expected=1, env=env)
+        self.assertIn("FAIL", result.stdout)
 
 
 if __name__ == "__main__":
