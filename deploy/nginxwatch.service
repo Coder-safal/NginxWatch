@@ -1,7 +1,12 @@
 [Unit]
 Description=nginxwatch website monitor
+Documentation=file:///opt/nginxwatch/README.md
 Wants=network-online.target
-After=network-online.target
+After=network-online.target nginx.service
+# Safety net against a tight restart loop; the growing RestartSec below normally keeps
+# restarts well under this limit.
+StartLimitIntervalSec=600
+StartLimitBurst=10
 
 [Service]
 Type=simple
@@ -11,13 +16,44 @@ WorkingDirectory=/var/lib/nginxwatch
 EnvironmentFile=-/etc/nginxwatch/secret.env
 ExecStart=/opt/nginxwatch/nginxwatch -c /etc/nginxwatch/nginxwatch.conf
 Restart=on-failure
+# Restart after 5 s, growing to at most 5 minutes while failures continue (for example
+# an invalid configuration or an nginx_dir that does not exist yet).
 RestartSec=5
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
+RestartSteps=10
+RestartMaxDelaySec=300
+# In-flight checks are aborted on SIGTERM, so a clean stop takes about a second.
+TimeoutStopSec=30
 StateDirectory=nginxwatch
 UMask=0077
+
+# Sandboxing. nginxwatch only reads nginx configuration and its own config, writes
+# its log under /var/lib/nginxwatch and opens outbound TCP connections.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

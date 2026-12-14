@@ -60,6 +60,7 @@ nginxwatch.conf
 
 # Build outputs, logs, and editor files
 /build/
+/build-sanitize/
 /.deps/
 /nginxwatch
 *.o

@@ -40,9 +40,9 @@ No SMTP settings are needed for checks and logging. Your real configuration, cre
 
 ## How it works
 
-1. Read the files directly inside `nginx_dir`, following enabled-site symlinks.
-2. Find domains and each HTTP/HTTPS listener in their `server` blocks.
-3. Check `/` locally using the real Host header and TLS name, and through public DNS.
+1. Read the files directly inside `nginx_dir`, following enabled-site symlinks. Files starting with a dot are skipped, and `nginx_file_suffix` can limit the scan to, for example, `.conf` files.
+2. Find domains and each HTTP/HTTPS listener in their `server` blocks, tokenizing comments, quotes and escapes the way nginx does. A file that cannot be read or parsed is reported, and every other file is still checked.
+3. Check `health_path` (default `/`) locally, connecting to the address nginx listens on with the real Host header and TLS name, and through public DNS.
 4. After three consecutive failed rounds, emit a DOWN event. Emit RECOVERED after the first healthy round.
 5. Rescan the nginx folder each round to discover changes automatically.
 
@@ -65,10 +65,13 @@ Public requests use normal libcurl proxy environment settings. Local requests by
 ./build/nginxwatch -c /path/to/settings.conf --test-email
 ./build/nginxwatch -c /path/to/settings.conf
 make test
+make sanitize    # AddressSanitizer and UndefinedBehaviorSanitizer build, all tests
+make valgrind    # Valgrind memory check of the unit tests and one --once run
+make lint        # cppcheck and shellcheck
 make clean
 ```
 
-Exit codes: `0` = checks healthy, test email accepted, or clean shutdown; `1` = unhealthy sites or failed test email; `2` = invalid arguments/settings, startup/discovery failure, or another fatal error. `--once` never sends alerts. Stop continuous monitoring with Ctrl+C or SIGTERM.
+Exit codes: `0` = checks healthy, test email accepted, or clean shutdown; `1` = unhealthy sites or failed test email; `2` = invalid arguments/settings, startup/discovery failure, an nginx file that could not be read in `--once` (results incomplete), interruption, or another fatal error. `--once` never sends alerts. Stop continuous monitoring with Ctrl+C or SIGTERM; in-flight requests are abandoned, so stopping takes about a second.
 
 ## Guides
 
@@ -76,6 +79,8 @@ Exit codes: `0` = checks healthy, test email accepted, or clean shutdown; `1` = 
 - [Install as a systemd service](docs/DEPLOYMENT.md)
 - [Troubleshooting and limits](docs/TROUBLESHOOTING.md)
 - [Code layout and development](docs/DEVELOPMENT.md)
+- [Production readiness and known limits](docs/PRODUCTION_READINESS.md)
+- [Audit report](docs/AUDIT_REPORT.md) and [validation results](docs/VALIDATION.md)
 
 Each function has its own `.cpp` file under `src/`, grouped by purpose. Use this README and the guides above for the implemented commands and behavior.
 
@@ -83,4 +88,9 @@ Each function has its own `.cpp` file under `src/`, grouped by purpose. Use this
 
 Run `make test`, check your actual nginx configuration with `--once`, send a test email, and verify a controlled outage and recovery. The automated tests use local HTTP and TLS SMTP fixtures; they do not verify your production nginx, DNS, firewall, or mail provider.
 
-A monitor on the same server cannot report that server losing power or network access. For a second machine, copy the relevant nginx files there and set `check_local = 0`, `check_public = 1`.
+Known limits:
+
+- A monitor on the same server cannot report that server losing power or network access. For a second machine, copy the relevant nginx files there and set `check_local = 0`, `check_public = 1`.
+- Public checks made from the same server are not an independent external check: they share its DNS resolver, routing and firewall.
+- Checks measure HTTP availability, not page content.
+- Only the nginx constructs described in [Supported nginx configuration](docs/TROUBLESHOOTING.md#supported-nginx-configuration) are understood; `include` directives are not followed.

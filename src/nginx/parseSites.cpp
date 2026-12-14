@@ -1,12 +1,32 @@
 #include "nginxwatch.hpp"
 
-std::vector<Site> parseSites(const std::string& text) {
-  auto tokens = tokenizeNginx(text);
+namespace {
+
+std::string lower(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+  return s;
+}
+
+std::string joinNames(const std::vector<std::string>& names) {
+  std::string out;
+  for (const auto& name : names) out += (out.empty() ? "" : " ") + name;
+  return out;
+}
+
+}  // namespace
+
+// Finds HTTP(S) endpoints in one nginx file. Endpoints with the same host, port and
+// scheme are merged. Optional notes describe constructs that limit what was discovered.
+std::vector<Site> parseSites(const std::string& text, std::vector<std::string>* notes) {
+  const auto tokens = tokenizeNginx(text);
   struct Scope {
     std::string kind;
     std::vector<std::string> names;
-    std::set<std::pair<int, bool>> listeners;
+    std::vector<Listen> listens;
+    std::vector<std::string> skipped;
     bool hasListen = false;
+    bool sslOn = false;
+    bool hasInclude = false;
     bool stream = false;
   };
   std::vector<Scope> scopes(1);
@@ -23,28 +43,42 @@ std::vector<Site> parseSites(const std::string& text) {
     } else if (t == ";") {
       auto& scope = scopes.back();
       if (!scope.stream && scope.kind == "server" && !directive.empty()) {
-        std::vector<std::string> args(directive.begin() + 1, directive.end());
-        if (directive[0] == "listen") {
+        const std::vector<std::string> args(directive.begin() + 1, directive.end());
+        const std::string& name = directive[0];
+        if (name == "listen") {
           scope.hasListen = true;
-          auto listener = parseListen(args);
-          if (listener.first) scope.listeners.insert(listener);
-        } else if (directive[0] == "server_name") {
-          for (auto name : args) {
-            std::transform(name.begin(), name.end(), name.begin(),
-                           [](unsigned char c) { return std::tolower(c); });
-            if (isTestableName(name)) scope.names.push_back(name);
+          const Listen listen = parseListen(args);
+          if (listen.port) scope.listens.push_back(listen);
+          else if (!listen.skipped.empty()) scope.skipped.push_back(listen.skipped);
+        } else if (name == "server_name") {
+          for (const auto& value : args) {
+            const std::string host = lower(value);
+            if (isTestableName(host)) scope.names.push_back(host);
           }
+        } else if (name == "ssl" && args.size() == 1 && lower(args[0]) == "on") {
+          scope.sslOn = true;  // legacy directive: every listener of this server uses TLS
+        } else if (name == "include") {
+          scope.hasInclude = true;
         }
       }
     } else if (t == "}") {
       if (scopes.size() == 1 || !directive.empty())
         throw std::runtime_error("Unexpected nginx closing brace or missing semicolon");
-      auto scope = scopes.back(); scopes.pop_back();
-      if (!scope.stream && scope.kind == "server") {
-        if (!scope.hasListen) scope.listeners.insert({80, false});
+      auto scope = scopes.back();
+      scopes.pop_back();
+      if (!scope.stream && scope.kind == "server" && !scope.names.empty()) {
+        if (!scope.hasListen) scope.listens.push_back(Listen{80, false, "", ""});
         for (const auto& name : scope.names)
-          for (const auto& listener : scope.listeners)
-            sites.insert({name, listener.first, listener.second});
+          for (const auto& listen : scope.listens)
+            mergeSite(sites, Site{name, listen.port, listen.ssl || scope.sslOn, listen.address});
+        if (notes) {
+          for (const auto& reason : scope.skipped)
+            notes->push_back("server " + joinNames(scope.names) + ": " + reason);
+          if (scope.hasInclude)
+            notes->push_back("server " + joinNames(scope.names) +
+                             ": uses include; listen or server_name directives inside included "
+                             "files are not discovered");
+        }
       }
     }
     directive.clear();
